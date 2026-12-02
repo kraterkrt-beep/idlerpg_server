@@ -2,16 +2,17 @@ import json
 import os
 import random
 import re
-import sqlite3
 import threading
 import time
 from contextlib import closing
 from typing import Optional
 
+import psycopg
+from psycopg.rows import dict_row
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
-DB_PATH = os.environ.get("DB_PATH", "idlerpg.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 ADMIN_NAME = os.environ.get("ADMIN_NAME", "").strip().lower()
 MAX_GOLD_PER_SEC = float(os.environ.get("MAX_GOLD_PER_SEC", "1000000000"))
 MAX_GPS = float(os.environ.get("MAX_GPS", "1000000000"))
@@ -58,29 +59,28 @@ def clamp(v, lo, hi):
 
 
 def connect():
-    c = sqlite3.connect(DB_PATH, check_same_thread=False)
-    c.row_factory = sqlite3.Row
-    return c
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not set")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def init_db():
-    folder = os.path.dirname(os.path.abspath(DB_PATH))
-    os.makedirs(folder, exist_ok=True)
     with closing(connect()) as c:
         c.execute(
             """CREATE TABLE IF NOT EXISTS players (
                 token TEXT PRIMARY KEY,
-                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                name TEXT NOT NULL,
                 data TEXT NOT NULL,
-                last_seen REAL NOT NULL,
-                created REAL NOT NULL)"""
+                last_seen DOUBLE PRECISION NOT NULL,
+                created DOUBLE PRECISION NOT NULL)"""
         )
+        c.execute("CREATE UNIQUE INDEX IF NOT EXISTS players_name_lower ON players (lower(name))")
         c.execute(
             """CREATE TABLE IF NOT EXISTS chat (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 name TEXT NOT NULL,
                 text TEXT NOT NULL,
-                ts REAL NOT NULL)"""
+                ts DOUBLE PRECISION NOT NULL)"""
         )
         c.commit()
 
@@ -101,7 +101,7 @@ def default_data():
 def fetch_player(c, token):
     if len(token) < 16 or len(token) > 64:
         raise HTTPException(401, "Missing or invalid token")
-    row = c.execute("SELECT token, name, data, last_seen FROM players WHERE token = ?", (token,)).fetchone()
+    row = c.execute("SELECT token, name, data, last_seen FROM players WHERE token = %s", (token,)).fetchone()
     if row is None:
         raise HTTPException(401, "Unknown player. Log in again.")
     return {"token": row["token"], "name": row["name"], "data": json.loads(row["data"]), "last_seen": row["last_seen"]}
@@ -109,7 +109,7 @@ def fetch_player(c, token):
 
 def store(c, p):
     t = now()
-    c.execute("UPDATE players SET data = ?, last_seen = ? WHERE token = ?",
+    c.execute("UPDATE players SET data = %s, last_seen = %s WHERE token = %s",
               (json.dumps(p["data"]), t, p["token"]))
     c.commit()
     p["last_seen"] = t
@@ -125,7 +125,7 @@ def validate_name(name):
 
 
 def name_taken(c, name, own_token=None):
-    row = c.execute("SELECT token FROM players WHERE name = ?", (name,)).fetchone()
+    row = c.execute("SELECT token FROM players WHERE lower(name) = lower(%s)", (name,)).fetchone()
     return row is not None and row["token"] != own_token
 
 
@@ -209,13 +209,13 @@ def login(body: LoginIn):
     if len(token) < 16 or len(token) > 64:
         raise HTTPException(400, "Bad token")
     with LOCK, closing(connect()) as c:
-        row = c.execute("SELECT token, name, data, last_seen FROM players WHERE token = ?", (token,)).fetchone()
+        row = c.execute("SELECT token, name, data, last_seen FROM players WHERE token = %s", (token,)).fetchone()
         if row is None:
             name = validate_name(body.name)
             if name_taken(c, name):
                 raise HTTPException(409, "That name is taken")
             t = now()
-            c.execute("INSERT INTO players (token, name, data, last_seen, created) VALUES (?, ?, ?, ?, ?)",
+            c.execute("INSERT INTO players (token, name, data, last_seen, created) VALUES (%s, %s, %s, %s, %s)",
                       (token, name, json.dumps(default_data()), t, t))
             c.commit()
             p = {"token": token, "name": name, "data": default_data(), "last_seen": t}
@@ -244,7 +244,7 @@ def rename(body: RenameIn, x_token: str = Header(default="")):
         name = validate_name(body.name)
         if name_taken(c, name, p["token"]):
             raise HTTPException(409, "That name is taken")
-        c.execute("UPDATE players SET name = ? WHERE token = ?", (name, p["token"]))
+        c.execute("UPDATE players SET name = %s WHERE token = %s", (name, p["token"]))
         c.commit()
         p["name"] = name
         store(c, p)
@@ -350,8 +350,8 @@ def post_chat(body: ChatIn, x_token: str = Header(default="")):
         if t - LAST_CHAT.get(p["token"], 0) < 1:
             raise HTTPException(429, "Slow down")
         LAST_CHAT[p["token"]] = t
-        c.execute("INSERT INTO chat (name, text, ts) VALUES (?, ?, ?)", (p["name"], text, t))
-        c.execute("DELETE FROM chat WHERE id <= (SELECT MAX(id) FROM chat) - ?", (CHAT_KEEP,))
+        c.execute("INSERT INTO chat (name, text, ts) VALUES (%s, %s, %s)", (p["name"], text, t))
+        c.execute("DELETE FROM chat WHERE id <= (SELECT MAX(id) FROM chat) - %s", (CHAT_KEEP,))
         c.commit()
         return {"ok": True}
 
@@ -360,7 +360,7 @@ def post_chat(body: ChatIn, x_token: str = Header(default="")):
 def get_chat(since: int = 0, x_token: str = Header(default="")):
     with closing(connect()) as c:
         fetch_player(c, x_token)
-        rows = c.execute("SELECT id, name, text, ts FROM chat WHERE id > ? ORDER BY id DESC LIMIT ?",
+        rows = c.execute("SELECT id, name, text, ts FROM chat WHERE id > %s ORDER BY id DESC LIMIT %s",
                          (since, CHAT_LIMIT)).fetchall()
         return {"messages": [dict(r) for r in reversed(rows)]}
 
@@ -458,7 +458,8 @@ def admin(body: AdminIn, x_token: str = Header(default="")):
             parts = text.split(None, 1)
             tname = parts[0][1:]
             text = parts[1] if len(parts) > 1 else ""
-            row = c.execute("SELECT token, name, data, last_seen FROM players WHERE name = ?", (tname,)).fetchone()
+            row = c.execute("SELECT token, name, data, last_seen FROM players WHERE lower(name) = lower(%s)",
+                            (tname,)).fetchone()
             if row is None:
                 return {"ok": False, "message": "No player named %s" % tname}
             target = {"token": row["token"], "name": row["name"],
